@@ -119,3 +119,11 @@ def test_live_ollama_produces_a_validated_ai_report(retriever: Retriever) -> Non
     )
     assert "## Confirmed observations" in state["report"]
     assert "AI-assisted" in state["report"]
+
+def test_camera_occlusion_ranks_its_failure_mode_near_the_top(retriever: Retriever) -> None:
+    graph = build_diagnostic_graph(retriever)
+    state = run_diagnosis(
+        get_scenario("camera_occlusion"), "What is wrong with the sensors, and why?", graph
+    )
+    ranked = [e.chunk_id for e in state["evidence"]]
+    assert "sensor_failure_modes.md::000" in ranked[:2], ranked

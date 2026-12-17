@@ -219,3 +219,50 @@ def test_timestamp_cause_kept_when_timestamp_issue_exists() -> None:
 def test_long_summary_reason_is_reported() -> None:
     report = _write(lambda prompt: _expl(summary="The camera deviates. " * 30))
     assert "replaced by a deterministic summary (too long" in report
+
+def test_second_attempt_is_used_after_a_rejected_answer() -> None:
+    answers = [_expl(causes=[_cause("Made up.", "nope.md::009")]), _expl()]
+    prompts: list[str] = []
+
+    def explainer(prompt: str) -> LLMExplanation:
+        prompts.append(prompt)
+        return answers[len(prompts) - 1]
+
+    report = _write(explainer)
+    assert len(prompts) == 2
+    assert "REJECTED" not in prompts[0]
+    assert "REJECTED" in prompts[1] and "unknown evidence id" in prompts[1]
+    assert "AI-assisted (fake-model)" in report
+    assert "second attempt is shown" in report
+
+
+def test_two_rejected_answers_fall_back_to_template() -> None:
+    calls: list[str] = []
+
+    def explainer(prompt: str) -> LLMExplanation:
+        calls.append(prompt)
+        return _expl(causes=[_cause("Made up.", "nope.md::009")])
+
+    report = _write(explainer)
+    assert len(calls) == 2
+    assert "AI report unavailable" in report
+    assert "after 2 attempts" in report
+    assert "**Report mode:**" not in report
+
+
+def test_connection_errors_are_not_retried() -> None:
+    calls: list[str] = []
+
+    def explainer(prompt: str) -> LLMExplanation:
+        calls.append(prompt)
+        raise ConnectionError("ollama is down")
+
+    report = _write(explainer)
+    assert len(calls) == 1
+    assert "AI report unavailable (ConnectionError" in report
+
+
+def test_feedback_prompt_lists_valid_evidence_ids() -> None:
+    prompt = build_prompt(SCENARIO, DIAGNOSIS, EVIDENCE, "Q", "the cause cited a wrong id")
+    assert "YOUR PREVIOUS ANSWER WAS REJECTED: the cause cited a wrong id" in prompt
+    assert "Valid evidence IDs: kb.md::000, kb.md::001" in prompt

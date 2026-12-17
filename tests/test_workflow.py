@@ -109,3 +109,19 @@ def test_report_has_disclaimer() -> None:
     )
     assert "not a real-time vehicle controller" in result["report"]
     assert "No inconsistencies detected" in result["report"]
+
+def test_query_adds_failure_mode_hint_for_the_faulty_sensor() -> None:
+    query = build_retrieval_query(diagnose_scenario(get_scenario("camera_occlusion")))
+    assert "occlusion" in query
+    assert query.count("occlusion") == 1  # one hint, even though three issues name the camera
+
+
+def test_query_hints_for_radar_and_lidar() -> None:
+    assert "multipath" in build_retrieval_query(diagnose_scenario(get_scenario("radar_multipath")))
+    assert "spurious" in build_retrieval_query(diagnose_scenario(get_scenario("lidar_outlier")))
+
+
+def test_no_hints_for_disagreement_timing_or_dropout() -> None:
+    for scenario_id in ("sensor_disagreement", "timestamp_mismatch", "radar_dropout"):
+        query = build_retrieval_query(diagnose_scenario(get_scenario(scenario_id)))
+        assert not any(word in query for word in ("occlusion", "multipath", "spurious"))

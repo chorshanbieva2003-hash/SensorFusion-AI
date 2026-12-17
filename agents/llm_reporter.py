@@ -1,4 +1,3 @@
-
 """Evidence-grounded report writing with a local Ollama model.
 
 The model only writes the explanatory parts (summary, possible causes,
@@ -34,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 MAX_CAUSES = 3
 MAX_CHECKS = 4
+MAX_ATTEMPTS = 2  # the second attempt only happens after a rejected answer
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 _SENSOR_NAMES = ("lidar", "camera", "radar")
 _SUMMARY_MAX_CHARS = 400
@@ -96,20 +96,34 @@ def build_prompt(
     diagnosis: DiagnosticResult,
     evidence: Sequence[RetrievedEvidence],
     question: str,
+    feedback: str = "",
 ) -> str:
-    """Build the user prompt: confirmed facts, numbered evidence, question."""
+    """Build the user prompt: confirmed facts, numbered evidence, question.
+
+    Args:
+        feedback: If given, why the previous answer was rejected (used for the
+            second attempt).
+    """
     facts = "\n".join([*observation_lines(scenario, diagnosis), *issue_lines(diagnosis)])
     blocks = "\n\n".join(
         f"[{e.chunk_id}] ({e.source}, {e.section})\n{chunk_body(e.text)}" for e in evidence
     )
     asked = question.strip() or "What is wrong with the sensors, and why?"
-    return (
+    prompt = (
         f"CONFIRMED OBSERVATIONS (computed by tools, treat as true):\n{facts}\n\n"
         f"EVIDENCE (retrieved documentation; it may or may not explain the observations):\n{blocks}\n\n"
         f"QUESTION: {asked}\n\n"
         "Write a short summary of the confirmed observations, up to 3 possible causes "
         "(each citing evidence IDs) and up to 4 recommended checks."
     )
+    if feedback.strip():
+        valid_ids = ", ".join(e.chunk_id for e in evidence)
+        prompt += (
+            f"\n\nYOUR PREVIOUS ANSWER WAS REJECTED: {feedback.strip()}\n"
+            f"Answer again. Valid evidence IDs: {valid_ids}. "
+            "Only describe causes that match the confirmed observations above."
+        )
+    return prompt
 
 
 # ------------------------------------------------------------- validation
@@ -159,6 +173,8 @@ def validate_explanation(
     Args:
         involved_sensors: Sensors named in a detected issue. A cause that
             mentions sensors but none of these is dropped (None disables this).
+        detected_labels: Issue labels the data shows. Text about timestamps or
+            dropouts is dropped unless such an issue was detected (None disables this).
 
     Returns the cleaned explanation and processing notes.
 
@@ -245,8 +261,10 @@ def validate_explanation(
 class OllamaReportWriter:
     """Report writer that asks a local Ollama model to explain the results.
 
-    Any failure (Ollama down, timeout, invalid JSON, nothing supported by the
-    evidence) produces the deterministic template report with a visible note.
+    If the first answer is rejected by validation, the model gets one more
+    attempt with the rejection reasons. Any other failure (Ollama down,
+    timeout, invalid JSON, or two rejected answers) produces the deterministic
+    template report with a visible note.
     """
 
     def __init__(self, explainer: Explainer | None = None, model_name: str | None = None) -> None:
@@ -280,6 +298,50 @@ class OllamaReportWriter:
             self._explainer = explain
         return self._explainer
 
+    def _explain_validated(
+        self,
+        scenario: Scenario,
+        diagnosis: DiagnosticResult,
+        evidence: Sequence[RetrievedEvidence],
+        question: str,
+    ) -> tuple[LLMExplanation, list[str]]:
+        """Ask the model, validate, and retry once if the answer was rejected."""
+        explainer = self._get_explainer()
+        allowed_text = "\n".join(
+            [
+                *observation_lines(scenario, diagnosis),
+                *issue_lines(diagnosis),
+                *(f"{e.chunk_id} {chunk_body(e.text)}" for e in evidence),
+            ]
+        )
+        fallback = (
+            f"The deterministic checks found {len(diagnosis.issues)} issue(s); "
+            f"overall severity is {diagnosis.severity.value}."
+        )
+        allowed_ids = {e.chunk_id for e in evidence}
+        involved = {s.value for issue in diagnosis.issues for s in issue.sensors}
+        detected = {issue.label for issue in diagnosis.issues}
+
+        feedback = ""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            raw = explainer(build_prompt(scenario, diagnosis, evidence, question, feedback))
+            try:
+                explanation, notes = validate_explanation(
+                    raw, allowed_ids, allowed_text + " " + fallback, fallback, involved, detected
+                )
+            except ReportGenerationError as exc:
+                if attempt == MAX_ATTEMPTS:
+                    raise ReportGenerationError(f"after {attempt} attempts, {exc}") from exc
+                logger.info("AI answer rejected (attempt %d): %s", attempt, exc)
+                feedback = str(exc)
+                continue
+            if attempt > 1:
+                notes.insert(
+                    0, "The first AI answer was rejected by the checks; the second attempt is shown."
+                )
+            return explanation, notes
+        raise ReportGenerationError("no AI answer was produced")  # not reachable
+
     def __call__(
         self,
         scenario: Scenario,
@@ -309,32 +371,10 @@ class OllamaReportWriter:
                 evidence_note,
             )
         try:
-            prompt = build_prompt(scenario, diagnosis, evidence, question)
-            raw = self._get_explainer()(prompt)
-            allowed_text = "\n".join(
-                [
-                    *observation_lines(scenario, diagnosis),
-                    *issue_lines(diagnosis),
-                    *(f"{e.chunk_id} {chunk_body(e.text)}" for e in evidence),
-                ]
-            )
-            fallback = (
-                f"The deterministic checks found {len(diagnosis.issues)} issue(s); "
-                f"overall severity is {diagnosis.severity.value}."
-            )
-            involved = {s.value for issue in diagnosis.issues for s in issue.sensors}
-            detected = {issue.label for issue in diagnosis.issues}
-            explanation, notes = validate_explanation(
-                raw,
-                {e.chunk_id for e in evidence},
-                allowed_text + " " + fallback,
-                fallback,
-                involved,
-                detected,
-            )
+            explanation, notes = self._explain_validated(scenario, diagnosis, evidence, question)
         except Exception as exc:  # connection, timeout, parsing, validation
             logger.warning("AI report failed: %s", exc)
-            reason = f"{type(exc).__name__}: {str(exc)[:400]}"
+            reason = f"{type(exc).__name__}: {str(exc)[:500]}"
             return build_template_report(
                 scenario,
                 diagnosis,
