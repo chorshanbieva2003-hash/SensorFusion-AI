@@ -1,0 +1,19 @@
+# Virtual environment and IDE
+.venv/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets and local config
+.env
+
+# Generated data
+chroma_db/
+exports/
+
+# OS
+.DS_Store
+Thumbs.db
