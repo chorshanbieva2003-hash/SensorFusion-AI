@@ -224,4 +224,3 @@ Settings can be changed through environment variables in `.env`.
 
 ---
 
-*Developed as an engineering research project exploring sensor diagnostics, retrieval-augmented generation and local LLM integration.*
